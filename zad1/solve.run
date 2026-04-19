@@ -1,0 +1,46 @@
+option solver cplex;
+option cplex_options 'mipdisplay=0';
+option omit_zero_rows 0;
+
+model model.mod;
+
+data;
+set PRODUCTS := A B;
+
+param Demand :=
+  A 1100
+  B 1200;
+
+param ResourceLimitZ1 :=
+  1 600
+  2 700
+  3 550;
+
+param ResourceLimitZ2 :=
+  1 1400
+  2 900
+  3 1200;
+
+read {i in 1..6} rawE[i] < "../dane/E_costs.txt";
+
+param _Ec;
+
+solve;
+
+let _Ec :=
+  sum {p in PRODUCTS, t in MONTHS} E_cost[p, t] * x[p, t] +
+  sum {p in PRODUCTS, tt in 1..2}
+    (warehouse_fee * z_bin[p, tt] + excess_unit * excess[p, tt]);
+
+printf "%.10g\n", _Ec > wyniki/expected_cost.txt;
+
+printf "\n========== Zadanie 1: minimalny koszt oczekiwany ==========\n";
+printf "TotalExpectedCost = %.8g\n\n", _Ec;
+printf "Plan produkcji x[p,t]:\n";
+display x;
+printf "\nStany magazynowe s[p,t]:\n";
+display s;
+printf "\nMagazyn (z_bin, excess), t=1,2:\n";
+display z_bin, excess;
+
+printf "\nZapisano wyniki/expected_cost.txt\n";

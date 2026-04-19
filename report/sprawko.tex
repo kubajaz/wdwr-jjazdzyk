@@ -1,0 +1,547 @@
+% !TEX program = pdflatex
+%!LW recipe=latexmk sprawko
+% Raport WDWR — kompilacja z katalogu report/: pdflatex sprawko.tex (2×)
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish,provide=*]{babel}
+\usepackage{geometry,amsmath,amssymb,graphicx}
+\newif\ifSprawkoEtb
+\IfFileExists{etoolbox.sty}{\SprawkoEtbtrue}{\SprawkoEtbfalse}
+\ifSprawkoEtb
+  \usepackage{hyperref}
+  \usepackage{microtype}
+\else
+  \usepackage{url}
+  \AtBeginDocument{\typeout{^^J*** sprawko.tex: brak etoolbox.sty — hyperref i microtype wylaczone.^^J*** Zainstaluj: sudo apt install texlive-latex-recommended^^J}}
+\fi
+\makeatletter
+\IfFileExists{listings.sty}{}{%
+  \def\input@path{{./vendor-listings/}}%
+}%
+\makeatother
+\usepackage{listings}
+\IfFileExists{listingsutf8.sty}{\usepackage{listingsutf8}}{}
+
+\geometry{margin=2.4cm}
+\ifSprawkoEtb
+  \hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue}
+\fi
+\graphicspath{{../wizualizacje/}}
+
+\lstdefinelanguage{AMPL}{
+  sensitive=true,
+  morekeywords={set,param,var,subject,to,minimize,maximize,solve,display,read,printf,option,model,data,problem,let,for,if,then,else,in,card,sum,exists,and,or,not,integer,binary,obj,default},
+  comment=[l]\#,
+  string=[b]",
+}
+\lstdefinestyle{codestyle}{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  breakatwhitespace=false,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  tabsize=2,
+  showstringspaces=false,
+  columns=fullflexible,
+}
+\lstset{style=codestyle}
+\IfFileExists{xcolor.sty}{\usepackage{xcolor}\lstset{numberstyle=\tiny\color{gray}}}{}
+\newcommand{\E}{\mathbb{E}}
+
+\title{Planowanie produkcji przy niepewności kosztów\\[0.4em]
+\large Model MIP, Pareto (koszt vs MAD) oraz FSD}
+\author{Projekt WDWR}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+W sprawozdaniu przedstawione jest rozwiązanie planowania produkcji przy niepewnych
+kosztach jednostkowych. Najpierw szuka się planu o najniższym koszcie średnim
+(zadanie~1). Następnie ten sam układ operacyjny jest oceniany przy wielu
+scenariuszach kosztów: pokazany jest kompromis między niskim kosztem oczekiwanym a
+mniejszym rozrzutem kosztów między scenariuszami (zadanie~2). Na końcu badane jest,
+czy przy losowych kosztach z rozkładu $t$-Studenta jedna strategia ma wyraźnie
+lepszy rozkład kosztu całkowitego od drugiej (FSD). W tekście streszcza się
+\emph{logikę} decyzji i wnioski z liczb; fragmenty kodu służą jako dowód
+implementacji; pełne pliki wskazano na końcu.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Wstęp}
+%======================================================================
+
+Rozpatrywany jest problem planowania produkcji dwóch wyrobów w trzech okresach przy
+znanym popycie, limitach zasobów w dwóch zakładach oraz magazynowaniu. Niepewność
+dotyczy wyłącznie \emph{kosztów jednostkowych} (sześć pozycji: produkcja A i B w
+miesiącach 1--3). Sens kolejnych etapów jest taki: najpierw uzyskuje się
+,,punkt odniesienia'' - plan najtańszy \emph{średnio}, gdy koszty zastępuje się
+ich średnimi z próby. Potem ten sam plan operacyjny jest wystawiany na wielość
+możliwych wektorów kosztów: widać, czy da się zejść z kosztu średniego bez
+,,rozstrzelenia'' wyniku po scenariuszach. Na końcu porównuje się strategie nie
+tylko jedną liczbą (średnia, MAD), ale całymi rozkładami kosztu całkowitego (FSD).
+
+\subsection{Dane wejściowe: koszty wielowymiarowe ($t$-Student)}
+Sześć kosztów jednostkowych traktowanych jest jak jeden losowy wektor (współzależność
+między produktami i miesiącami). Z treści zadania bierze się wektor typowych
+wartości $\boldsymbol{\mu}$ oraz macierz $\boldsymbol{\Sigma}$ opisującą skalę i
+zależności, a gęstość ogonów kontroluje się $\nu=4$ (cięższe ogony niż przy normalnym).
+Losuje się realizacje z wielowymiarowego $t$ (w R: \texttt{rmvt}, pakiet
+\texttt{mvtnorm}; ziarno \texttt{set.seed(123)}). Wszystkie koszty muszą mieścić się
+w sensownym przedziale $[20,60]$~zł/szt. - realizacje poza skrzynią są odrzucane,
+dopóki nie zbierze się $100$ wierszy scenariuszy. To ma dwie konsekwencje:
+średnie po odrzuceniach (tabela~\ref{tab:Ecosts}) nie są równe $\boldsymbol{\mu}$
+- odcinanie górnych i dolnych wartości przesuwa środek masy; oraz scenariusze
+są ze sobą skorelowane, co jest właściwe przy wspólnym szoku kosztowym.
+
+Wektor $\boldsymbol{\mu}$ (zł/szt.):
+\[
+\boldsymbol{\mu} = (55,\; 40,\; 50,\; 35,\; 45,\; 30)^\top .
+\]
+
+Macierz $\boldsymbol{\Sigma}$ ($6\times 6$, wierszami):
+\[
+\boldsymbol{\Sigma} =
+\begin{pmatrix}
+ 1 & 1 & 0 & 2 & -1 & -1 \\
+ 1 & 16 & -6 & -6 & -2 & 12 \\
+ 0 & -6 & 4 & 2 & -2 & -5 \\
+ 2 & -6 & 2 & 25 & 0 & -17 \\
+ -1 & -2 & -2 & 0 & 9 & -5 \\
+ -1 & 12 & -5 & -17 & -5 & 36
+\end{pmatrix}.
+\]
+
+Parametry: $\nu=4$, skrzynia $[20,60]$, liczba scenariuszy $100$.
+
+Średnie empiryczne po scenariuszach (wejście do \texttt{dane/E\_costs.txt}, użyte
+w zadaniu~1) - w tabeli~\ref{tab:Ecosts} wartości zaokrąglone; pełna precyzja w pliku.
+
+\begin{table}[htbp]
+\centering
+\caption{Średnie empiryczne kosztów jednostkowych po odrzuceniach (zł/szt., zaokr.).}
+\label{tab:Ecosts}
+\begin{tabular}{@{}lcccccc@{}}
+\hline
+ & A1 & A2 & A3 & B1 & B2 & B3 \\
+\hline
+średnia & 54{,}97 & 39{,}93 & 50{,}24 & 33{,}79 & 44{,}91 & 31{,}07 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Dane deterministyczne modelu operacyjnego}
+Popyt (szt.): $D_A=1100$, $D_B=1200$ (wystawienie w miesiącu $t=3$).
+Limity zasobów Z1 (miesięcznie): $(600,\,700,\,550)$; Z2: $(1400,\,900,\,1200)$.
+(Wartości z sekcji \texttt{data} w skryptach \texttt{solve.run}.)
+
+\section{Przebieg prac}
+\subsection{Kolejność etapów i sens każdego kroku}
+\begin{description}
+  \item[Etap 1 - dane.] Bez sensownej próby kosztów modele byłyby liczone w próżni.
+        Generacja w R daje jednocześnie średnie do zadania~1 i pełną macierz scenariuszy
+        do zadania~2 - te same założenia losowe na całej ścieżce.
+  \item[Etap 2 - zadanie~1.] Daje jeden plan i jedną liczbę: ile wynosi koszt
+        ,,średnio'' przy dopuszczalnych decyzjach. To punkt odniesienia: czy front
+        w zadaniu~2 zaczyna się od podobnej wartości.
+  \item[Etap 3 - zadanie~2.] Tu pojawia się druga intuicja: ten sam plan może być
+        tani średnio, ale kosztować bardzo różnie w poszczególnych wierszach macierzy
+        scenariuszy. MAD mierzy ten rozstrzał; przebieg frontu pokazuje, ile trzeba
+        dopłacić średnio, żeby MAD spadł.
+  \item[Etap 4 - FSD.] Średnia i MAD to agregaty; FSD patrzy na cały rozkład kosztu
+        całkowitego przy losowanych kosztach jednostkowych - inne pytanie, często
+        bardziej w stylu ,,czy któryś plan jest jednoznacznie lepszy losowo''.
+  \item[Etap 5.] Zebranie wniosków w raporcie.
+\end{description}
+
+\subsection{Założenia przyjęte w modelu}
+\begin{itemize}
+  \item Popyt jest znany; realizacja w trzecim miesiącu.
+  \item Ograniczenia Z1 i Z2 są liniowe w produkcji i wiążą co miesiąc.
+  \item Produkcja jest całkowitoliczbowa; wybór magazynu jest binarny.
+  \item Niepewność dotyczy wyłącznie kosztów jednostkowych.
+\end{itemize}
+
+\section{Logika modeli}
+
+\textbf{MIP zamiast czystego LP.} Magazyn ma skokową opłatę (duży vs mały) i próg
+pojemności, więc pojawiają się zmienne całkowitoliczbowe (produkcja w sztukach) i
+binarne (wybór wariantu magazynu). Solver (CPLEX) znajduje optimum na dopuszczalnym
+zbiorze.
+
+\textbf{Koszt oczekiwany (zadanie~1).} Funkcja celu opiera się na średnich kosztach
+jednostkowych z tabeli~\ref{tab:Ecosts}; to odpowiada szukaniu planu o najniższym
+typowym koszcie, bez rozwijania pełnej sumy po scenariuszach w jednym modelu. W
+zadaniu~2 ten sam średni koszt całkowity liczy się już jako średnia po wszystkich
+wierszach macierzy scenariuszy.
+
+\textbf{MAD (zadanie~2).} Dla ustalonego planu w każdym scenariuszu liczy się koszt
+produkcji przy kosztach z tego wiersza i porównuje z kosztem przy tych samych średnich
+$\E[c]$. Duże różnice między scenariuszami podnoszą MAD: plan jest wtedy bardziej
+,,nierówny'' między możliwymi światami losowymi.
+
+\textbf{Front Pareto.} Nie da się jednocześnie minimalizować kosztu średniego i MAD.
+Nakłada się więc górny limit na koszt oczekiwany i przy każdym limicie szuka się planu
+o najmniejszym MAD; zmiana limitu generuje kolejne punkty kompromisu.
+
+\textbf{FSD.} Jeśli dystrybuanta jednego planu leży stale pod drugą, pierwszy ma więcej
+masy przy niższych kosztach (lepszy w sensie pierwszego rzędu). Gdy krzywe się
+przecinają, żaden z dwóch planów nie dominuje drugiego w tym sensie: poprawa w jednym
+zakresie kosztów idzie w parze z pogorszeniem w innym.
+
+%======================================================================
+\section{Specyfikacja problemu decyzyjnego}
+%======================================================================
+
+Decyzją jest harmonogram produkcji (ile wyrobu A i B w każdym miesiącu). Stan magazynu
+wynika z bilansu: poprzedni stan plus produkcja minus wystawienie popytu w ostatnim
+miesiącu. Zużycie zasobów w zakładach jest liniowe w produkcji - stąd proste
+nierówności miesięczne. Magazyn między miesiącami 1 a 2 ma logikę progową: powyżej
+pewnego stanu włącza się koszt stały dużego magazynu i nadwyżki - stąd zmienne
+binarne i całkowitoliczbowe.
+
+\textbf{Zmienna główna:} $x_{p,t}$ - produkcja.
+
+\textbf{Pomocnicze:} $s_{p,t}$ (stany), $z^{bin}_{p,tt}$ (duży magazyn), $excess_{p,tt}$
+(nadwyżka ponad próg).
+
+\textbf{Zadanie~1:} minimalizować koszt oczekiwany przy powyższych regułach.
+
+\textbf{Zadanie~2:} przy tych samych regułach operacyjnych minimalizować MAD przy
+narzuconym górnym limicie na koszt oczekiwany - powstaje rodzina rozwiązań (front).
+
+%======================================================================
+\section{Zadanie~1: model, fragment implementacji, wynik}
+%======================================================================
+
+Model łączy bilans magazynowy z limitami zakładów oraz funkcją celu będącą sumą
+kosztów produkcji przy średnich cenach jednostkowych i kosztów magazynu (szczegóły
+magazynu: \texttt{WareBigM}, \texttt{WareExcess}, \texttt{ExcessCap}).
+
+\paragraph{Interpretacja wyniku zadania~1.}
+Otrzymany koszt ok.\ $100\,134$~zł (plik \texttt{expected\_cost.txt}) jest typową
+wartością referencyjną: przy średnich kosztach jednostkowych z tabeli~\ref{tab:Ecosts}
+solver dobiera plan, który bilansuje produkcję w czasie i zużycie zasobów tak, by nie
+płacić zbędnie za magazyn i nadwyżki. Plan S1 (sekcja wyników) koncentruje produkcję A
+w jednym miesiącu i rozładowuje B pod koniec horyzontu - to wynik napięcia limitów
+i kosztów średnich, a nie ,,ręczne'' rozłożenie.
+
+\paragraph{\texttt{zad1/model.mod}: bilans magazynu i limit Z1.}
+\lstinputlisting[
+  language=AMPL,
+  float=htbp,
+  caption={AMPL, zadanie~1: bilans \texttt{s} oraz zużycie zasobów w Z1.},
+  firstline=21,
+  lastline=31
+]{../zad1/model.mod}
+
+\paragraph{Funkcja celu (zadanie~1).}
+\lstinputlisting[
+  language=AMPL,
+  float=htbp,
+  caption={AMPL, zadanie~1: koszt oczekiwany (produkcja + magazyn).},
+  firstline=42,
+  lastline=45
+]{../zad1/model.mod}
+
+\paragraph{Uruchomienie (\texttt{zad1/solve.run}).}
+Wczytanie sześciu liczb z \texttt{../dane/E\_costs.txt}, \texttt{solve}, zapis
+skalara kosztu do \texttt{wyniki/expected\_cost.txt}.
+\lstinputlisting[
+  language=AMPL,
+  float=htbp,
+  caption={AMPL, zadanie~1: solver i ścieżki plików (początek \texttt{solve.run}).},
+  firstline=1,
+  lastline=5
+]{../zad1/solve.run}
+\lstinputlisting[
+  language=AMPL,
+  float=htbp,
+  caption={AMPL, zadanie~1: odczyt \texttt{E\_costs.txt} i wywołanie \texttt{solve}.},
+  firstline=24,
+  lastline=35
+]{../zad1/solve.run}
+
+\paragraph{Wynik skalarny.} $\texttt{expected\_cost.txt} = 100\,133{,}7008$.
+
+%======================================================================
+\section{Budowanie frontu Pareto w zadaniu~2}
+%======================================================================
+
+Do tego samego szkieletu bilansów dopisuje się $100$ wierszy kosztów jednostkowych
+(\texttt{S\_cost}) oraz zmienne odchyłek \texttt{d\_plus}, \texttt{d\_minus} dla każdego
+scenariusza. Ograniczenie \texttt{MAD\_lin} mówi: różnica między kosztem produkcji w
+scenariuszu a kosztem liczonym przy średnich $\E[c]$ musi się rozłożyć na nadwyżkę lub
+niedobór - stąd liniowość w $x$. Ograniczenie \texttt{CostCap} z parametrem
+\texttt{epsilon\_cost} pilnuje, by średni koszt całkowity nie przekraczał ustalonego
+poziomu. W jednym pliku są dwa nazwane problemy AMPL: najpierw sam koszt oczekiwany
+(\texttt{Task1\_Cost}), potem minimalizacja MAD przy capie (\texttt{Task2\_MAD}).
+
+\paragraph{Interpretacja przed listingami.}
+Pętla po $\varepsilon$ rozciąga dopuszczalny koszt średni od minimum (jak w zad.~1) do
+punktu, gdzie MAD byłby najmniejszy przy bardzo luźnym limicie kosztu. Punkty po drodze
+to realne kompromisy: drożej średnio $\rightarrow$ zwykle spokojniej między scenariuszami.
+
+\paragraph{\texttt{zad2/model.mod}: MAD i limit kosztu.}
+\lstinputlisting[
+  language=AMPL,
+  float=htbp,
+  caption={AMPL, zadanie~2: wiązanie odchyłek scenariuszowych i \texttt{CostCap}.},
+  firstline=55,
+  lastline=64
+]{../zad2/model.mod}
+
+\paragraph{Dwa problemy w jednym pliku AMPL.}
+\lstinputlisting[
+  language=AMPL,
+  float=htbp,
+  caption={AMPL, zadanie~2: deklaracje \texttt{Task1\_Cost} i \texttt{Task2\_MAD}.},
+  firstline=74,
+  lastline=83
+]{../zad2/model.mod}
+
+\paragraph{Pętla po $\varepsilon$ w \texttt{zad2/solve.run}.}
+Najpierw rozwiązanie jak w zad.~1 (koszt $C_{\min}$), potem luźne MAD ($C_{\mathrm{mad}}$),
+następnie dla $\texttt{kk}=0..19$: ustaw $\varepsilon$, \texttt{solve}, zapis punktu
+$(\E[\text{koszt}], \mathrm{MAD})$.
+\lstinputlisting[
+  language=AMPL,
+  float=htbp,
+  caption={AMPL, zadanie~2: pętla po \texttt{kk}, zapis kosztu i MAD (fragment).},
+  firstline=67,
+  lastline=77
+]{../zad2/solve.run}
+
+%======================================================================
+\section{R: dane, koszty na scenariuszach, FSD}
+%======================================================================
+
+\subsection{Generacja scenariuszy (\texttt{data\_prep.R})}
+Skrypt realizuje opis z sekcji o danych: losowanie, odrzucenie, zapis średnich i macierzy.
+Istotne jest, że te same średnie trafiają do zadania~1, a surowe wiersze do zadania~2 - dzięki
+temu wyniki obu części można porównywać sensownie.
+\lstinputlisting[
+  language=R,
+  float=htbp,
+  caption={R: losowanie $t$-Studenta, skrzynia, zapis \texttt{E\_costs} i \texttt{S\_cost\_flat} (fragment).},
+  firstline=60,
+  lastline=98
+]{../skrypty/data_prep.R}
+
+\subsection{Funkcje pod FSD (\texttt{fsd\_analysis.R})}
+Dla każdego zapisanego planu odtwarza się koszt magazynu według tych samych reguł co w
+modelu (progi, opłaty), a koszt produkcji w scenariuszu to suma iloczynów składowych
+planu i kosztów jednostkowych z tego wiersza. Powstaje wektor kosztów całkowitych
+- po jednej wartości na scenariusz - i na nim rysuje się ECDF oraz sprawdza
+przecięcia (FSD).
+\lstinputlisting[
+  language=R,
+  float=htbp,
+  caption={R: koszt całkowity w każdym scenariuszu (fragment).},
+  firstline=80,
+  lastline=88
+]{../skrypty/fsd_analysis.R}
+Poniżej: definicje FSD i testu przecięcia ECDF na wspólnej siatce (ASCII).
+\lstinputlisting[
+  language=R,
+  float=htbp,
+  caption={R: porównanie dystrybuant i wykrywanie przecięć (fragment).},
+  firstline=101,
+  lastline=123
+]{../skrypty/fsd_analysis.R}
+
+\subsection{Marginały $t$-Studenta (\texttt{plot\_t\_student.R})}
+Histogramy dla każdej współrzędnej pokazują, jak po odrzuceniach kształtują się koszty
+w próbce: czy masa jest skupiona, czy ściągnięta do granic skrzyni. To pomaga ocenić,
+czy scenariusze nie są ,,puste'' lub nienaturalnie jednostajne.
+\lstinputlisting[
+  language=R,
+  float=htbp,
+  caption={R: wczytanie \texttt{S\_cost\_flat.txt} przed rysunkiem marginałów (fragment).},
+  firstline=43,
+  lastline=55
+]{../skrypty/plot_t_student.R}
+
+%======================================================================
+\section{Weryfikacja i wyniki}
+%======================================================================
+
+\subsection{Spójność liczb}
+Koszt oczekiwany z zadania~1 i pierwszy punkt frontu różnią się tylko o rząd
+zaokrągleń zapisu CSV - to potwierdza, że skraj $\varepsilon$ faktycznie odtwarza
+ten sam typ optimum co osobny model w \texttt{zad1}. Plany produkcji zapisane przy
+wybranych iteracjach pochodzą z jednej pętli, więc porównanie strategii ma sens.
+
+\subsection{Front Pareto - co widać w tabeli~\ref{tab:pareto}}
+Największy spadek MAD następuje na początku, gdy lekko poluzuje się wymóg kosztu
+średniego: pierwsze punkty frontu kupują dużą redukcję ryzyka (MAD) przy względnie
+niewielkim wzroście kosztu oczekiwanego. To typowe: rozwiązania o wyższym koszcie średnim bywają blisko siebie
+w przestrzeni decyzji, a dopiero dalsze
+rozluźnianie $\varepsilon$ przestaje zmieniać plan - stąd końcowe powtarzające się
+wiersze (ten sam kompromis numerycznie, MAD ustabilizowany ok.\ $986$). Wniosek
+praktyczny: po pewnym momencie dalsze podnoszenie dopuszczalnego kosztu średniego
+nie daje już nowych planów ani niższego MAD - sens ma patrzenie na środek i początek
+frontu, nie tylko na koniec.
+
+\begin{table}[htbp]
+\centering
+\caption{Front Pareto: $\E[\text{koszt}]$ vs MAD.}
+\label{tab:pareto}
+\small
+\begin{tabular}{@{}r r r@{}}
+\hline
+$k$ & $\E[\text{koszt}]$ & MAD \\
+\hline
+ 0 & 100\,134 & 5000{,}12 \\
+ 1 & 103\,205 & 3166{,}71 \\
+ 2 & 106\,276 & 1809{,}94 \\
+ 3 & 109\,347 & 1257{,}38 \\
+ 4 & 112\,402 & 1053{,}41 \\
+ 5 & 115\,489 & 1038{,}98 \\
+ 6 & 118\,560 & 1026{,}54 \\
+ 7 & 121\,631 & 1017{,}96 \\
+ 8 & 124\,702 & 1010{,}91 \\
+ 9 & 127\,773 & 1005{,}78 \\
+10 & 130\,844 & 1001{,}29 \\
+11 & 133\,915 &  995{,}91 \\
+12 & 136\,986 &  992{,}43 \\
+13 & 140\,057 &  989{,}826 \\
+14 & 143\,128 &  987{,}504 \\
+15 & 146\,199 &  986{,}203 \\
+16 & 146\,608 &  986{,}102 \\
+17 & 146\,608 &  986{,}102 \\
+18 & 146\,608 &  986{,}102 \\
+19 & 146\,608 &  986{,}102 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Strategie S1--S4 na froncie i pod analizę FSD}
+Na początku pod analizę FSD wzięto trzy plany zapisane przy indeksach pętli
+$k\in\{0,9,19\}$ - w przybliżeniu równych odstępach na dyskretyzacji
+$k=0,\ldots,19$ w \texttt{zad2/solve.run}. Odpowiadają im pliki
+\texttt{prod\_S1.txt} ($k=0$), \texttt{prod\_S2.txt} ($k=9$),
+\texttt{prod\_S3.txt} ($k=19$). Na rysunku~\ref{fig:fsd12}(a) dystrybuanty empiryczne kosztu całkowitego dla tej
+trójki nie przecinają się: przy tej próbce przy każdej parze jedna krzywa leży w
+całości pod drugą, więc nie widać tu braku dominacji stochastycznej w postaci
+przecięć ECDF.
+
+Żeby sprawdzić zachowanie sąsiadów na froncie, dopisano czwarty plan S4 z
+\texttt{prod\_S4.txt}, zapisany przy $k=1$ - bezpośrednio obok S1. Na
+rysunku~\ref{fig:fsd12}(b) pojawiają się przecięcia ECDF, m.in.\ dla par z udziałem
+S1 i S4: to oznacza brak dominacji stochastycznej pierwszego rzędu dla części par -
+wybór planu zależy od tego, czy ważniejszy jest typowy poziom kosztu, czy ochrona
+przed gorszymi realizacjami w ogonie rozkładu.
+
+Plan S1 (najniższy koszt średni przy danym capie) koncentruje produkcję A w jednym
+miesiącu i odkłada B głównie na koniec horyzontu. Plan S4 ($k=1$) już rozłożenie A na
+miesiące 2--3 i wcześniejsze wypuszczenie części B - to zgodne z kompromisem blisko
+minimum kosztu oczekiwanego, ale z innym profilem kosztów w scenariuszach niż S1.
+S2 i S3 leżą dalej wzdłuż frontu; różnice między czterema harmonogramami pokazują,
+że ,,taniej średnio'' i ,,inny rozkład kosztu losowego'' nie muszą iść w parze.
+
+\begin{center}\small
+\begin{tabular}{@{}ccc@{}}
+\hline
+\multicolumn{3}{c}{S1 ($k=0$)} \\
+\hline
+$p$ & $t$ & $x$ \\
+\hline
+A & 1 & 0 \\ A & 2 & 1100 \\ A & 3 & 0 \\
+B & 1 & 415 \\ B & 2 & 0 \\ B & 3 & 785 \\
+\hline
+\end{tabular}
+\quad
+\begin{tabular}{@{}ccc@{}}
+\hline
+\multicolumn{3}{c}{S2 ($k=9$)} \\
+\hline
+$p$ & $t$ & $x$ \\
+\hline
+A & 1 & 0 \\ A & 2 & 400 \\ A & 3 & 1009 \\
+B & 1 & 282 \\ B & 2 & 617 \\ B & 3 & 301 \\
+\hline
+\end{tabular}
+\\[0.75em]
+\begin{tabular}{@{}ccc@{}}
+\hline
+\multicolumn{3}{c}{S3 ($k=19$)} \\
+\hline
+$p$ & $t$ & $x$ \\
+\hline
+A & 1 & 308 \\ A & 2 & 385 \\ A & 3 & 949 \\
+B & 1 & 285 \\ B & 2 & 617 \\ B & 3 & 298 \\
+\hline
+\end{tabular}
+\quad
+\begin{tabular}{@{}ccc@{}}
+\hline
+\multicolumn{3}{c}{S4 ($k=1$)} \\
+\hline
+$p$ & $t$ & $x$ \\
+\hline
+A & 1 & 0 \\ A & 2 & 674 \\ A & 3 & 426 \\
+B & 1 & 367 \\ B & 2 & 169 \\ B & 3 & 664 \\
+\hline
+\end{tabular}
+\end{center}
+
+\subsection{Wykresy - co można odczytać}
+Rysunek~\ref{fig:tstud}: marginały kosztów po odrzuceniach. Widać, czy rozkłady są
+wąskie czy rozciągnięte i czy gromadzą się przy granicach $[20,60]$ - to buduje
+intuicję, jak bardzo scenariusze mogą ,,rozjeżdżać'' koszt produkcji w symulacji.
+
+Rysunek~\ref{fig:fsd12}: panel (a) odnosi się do S1, S2, S3; panel (b) dodaje S4
+obok S1 (por. podrozdział wyżej).
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\linewidth]{t_student_marginals.png}
+  \caption{Marginalne rozkłady kosztów jednostkowych (dane z \texttt{S\_cost\_flat.txt}).}
+  \label{fig:tstud}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{minipage}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{fsd_ecdf.png}\\[0.35em]
+    {\small\textbf{(a)} S1, S2, S3 ($k=0,9,19$).}
+  \end{minipage}
+  \hfill
+  \begin{minipage}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{fsd_ecdf_4.png}\\[0.35em]
+    {\small\textbf{(b)} Z S4 ($k=1$): przecięcia ECDF, brak FSD dla części par.}
+  \end{minipage}
+  \caption{Empiryczne dystrybuanty kosztu całkowitego (FSD).}
+  \label{fig:fsd12}
+\end{figure}
+
+%======================================================================
+\section{Podsumowanie}
+%======================================================================
+
+Najważniejsze wnioski są następujące. (1)~Plan najtańszy przy średnich kosztach
+jednostkowych jest dobrym punktem startu, ale nie opisuje rozstrzału między
+scenariuszami - stąd sens zadania~2. (2)~Front Pareto pokazuje, że spory spadek MAD
+osiąga się na początku poluzowania kosztu średniego; dalsze rozciąganie $\varepsilon$
+bywa już jałowe numerycznie (powtarzające się punkty). (3)~Porównanie dystrybuant
+(FSD) ujawnia, że strategie blisko siebie na froncie mogą mieć przecinające się
+krzywe kosztu całkowitego - wtedy nie wystarczy jedna liczba średnia ani MAD, by
+powiedzieć, który plan ,,jest lepszy'' bez doprecyzowania preferencji względem ryzyka.
+
+Fragmenty kodu w tekście ilustrują implementację; pełne pliki źródłowe:
+
+\texttt{zad1/model.mod}, \texttt{zad1/solve.run},
+\texttt{zad2/model.mod}, \texttt{zad2/solve.run},
+\texttt{skrypty/data\_prep.R}, \texttt{skrypty/fsd\_analysis.R},
+\texttt{skrypty/plot\_t\_student.R},
+oraz wyniki w \texttt{zad1/wyniki/}, \texttt{zad2/wyniki/}.
+
+\end{document}

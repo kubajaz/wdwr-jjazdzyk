@@ -1,0 +1,104 @@
+option solver cplex;
+option cplex_options 'mipdisplay=0';
+option omit_zero_rows 0;
+
+model model.mod;
+
+data;
+set PRODUCTS := A B;
+
+param Demand :=
+  A 1100
+  B 1200;
+
+param ResourceLimitZ1 :=
+  1 600
+  2 700
+  3 550;
+
+param ResourceLimitZ2 :=
+  1 1400
+  2 900
+  3 1200;
+
+read {i in 1..6} rawE[i] < "../dane/E_costs.txt";
+
+read {sc in SCENARIOS, j in 1..6} S_cost[sc, j] < "../dane/S_cost_flat.txt";
+
+param _Ec;
+
+# --- Wewnętrznie: ten sam optymalny koszt oczekiwany co w zad1 (do granicy ε) ---
+problem Task1_Cost;
+solve;
+
+let _Ec :=
+  sum {p in PRODUCTS, t in MONTHS} E_cost[p, t] * x[p, t] +
+  sum {p in PRODUCTS, tt in 1..2}
+    (warehouse_fee * z_bin[p, tt] + excess_unit * excess[p, tt]);
+
+printf "\n========== Zadanie 2a/b: punkt odniesienia — min. koszt oczekiwany ==========\n";
+printf "ExpectedTotalCost (jak w zad. 1) = %.8g\n\n", _Ec;
+display x;
+
+param Cmin;
+param Cmad;
+let Cmin := _Ec;
+
+let epsilon_cost := 1e7;
+problem Task2_MAD;
+solve;
+let Cmad :=
+  sum {p in PRODUCTS, t in MONTHS} E_cost[p, t] * x[p, t] +
+  sum {p in PRODUCTS, tt in 1..2}
+    (warehouse_fee * z_bin[p, tt] + excess_unit * excess[p, tt]);
+
+printf "\n========== Front Pareto: epsilon w [%g, %g] ==========\n", Cmin, Cmad;
+
+param Pt_C {0..19};
+param Pt_MAD {0..19};
+param k_last := 19;
+
+for {kk in 0..k_last} {
+  let epsilon_cost := Cmin + (kk / k_last) * (Cmad - Cmin);
+  problem Task2_MAD;
+  solve;
+  let _Ec :=
+    sum {p in PRODUCTS, t in MONTHS} E_cost[p, t] * x[p, t] +
+    sum {p in PRODUCTS, tt in 1..2}
+      (warehouse_fee * z_bin[p, tt] + excess_unit * excess[p, tt]);
+  let Pt_C[kk] := _Ec;
+  let Pt_MAD[kk] :=
+    (sum {sc in SCENARIOS} (d_plus[sc] + d_minus[sc])) / card(SCENARIOS);
+
+  if kk = 0 then {
+    printf "%s\n", "p,t,x" > wyniki/prod_S1.txt;
+    for {p in PRODUCTS, t in MONTHS} {
+      printf "%s,%d,%.0f\n", p, t, x[p, t] >> wyniki/prod_S1.txt;
+    }
+  }
+  if kk = 1 then {
+    printf "%s\n", "p,t,x" > wyniki/prod_S4.txt;
+    for {p in PRODUCTS, t in MONTHS} {
+      printf "%s,%d,%.0f\n", p, t, x[p, t] >> wyniki/prod_S4.txt;
+    }
+  }
+  if kk = 9 then {
+    printf "%s\n", "p,t,x" > wyniki/prod_S2.txt;
+    for {p in PRODUCTS, t in MONTHS} {
+      printf "%s,%d,%.0f\n", p, t, x[p, t] >> wyniki/prod_S2.txt;
+    }
+  }
+  if kk = 19 then {
+    printf "%s\n", "p,t,x" > wyniki/prod_S3.txt;
+    for {p in PRODUCTS, t in MONTHS} {
+      printf "%s,%d,%.0f\n", p, t, x[p, t] >> wyniki/prod_S3.txt;
+    }
+  }
+}
+
+printf "%s\n", "ExpectedTotalCost,Risk_MAD" > wyniki/pareto.csv;
+for {kk in 0..k_last} {
+  printf "%g,%g\n", Pt_C[kk], Pt_MAD[kk] >> wyniki/pareto.csv;
+}
+
+printf "\nZapisano wyniki/pareto.csv oraz prod_S1, prod_S4, prod_S2, prod_S3 (20 punktów frontu).\n";
